@@ -700,7 +700,6 @@ MixpanelLib.prototype._maybe_clear_batch_queues = function(reason) {
 
         var trigger = storage_unwritable ? 'STORAGE_UNWRITABLE' : 'QUEUE_OVERSIZE';
         var clear_reason = reason + ':' + trigger;
-        console.error('Cleared Mixpanel batch queue ' + key + ' (' + size + ' items): ' + clear_reason);
         if (delivery_metrics_reporter) {
             try {
                 delivery_metrics_reporter({'type': 'drop', 'count': size, 'reason': clear_reason, 'queue': suffix.slice(1)});

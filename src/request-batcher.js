@@ -56,23 +56,6 @@ RequestBatcher.prototype.start = function() {
 };
 
 /**
- * Cancel any pending (backed-off) retry and flush now with the default
- * interval restored. Used when the network comes back or the page becomes
- * visible again. No-op if stopped or a request is already in flight.
- */
-RequestBatcher.prototype.retryNow = function() {
-    if (this.stopped || this.requestInProgress) {
-        return;
-    }
-    if (this.timeoutID) {
-        clearTimeout(this.timeoutID);
-        this.timeoutID = null;
-    }
-    this.flushInterval = this.libConfig['batch_flush_interval_ms'];
-    this.flush();
-};
-
-/**
  * Stop flushing batches. Can be restarted by calling start().
  */
 RequestBatcher.prototype.stop = function() {

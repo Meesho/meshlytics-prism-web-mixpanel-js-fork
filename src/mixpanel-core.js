@@ -271,7 +271,6 @@ MixpanelLib.prototype._init = function(token, config, name) {
             console.log('Turning off Mixpanel request-queueing; needs XHR and localStorage support');
         } else {
             this.init_batchers();
-            this._add_batch_retry_listeners();
             if (sendBeacon && window.addEventListener) {
                 // Before page closes or hides (user tabs away etc), attempt to flush any events
                 // queued up via navigator.sendBeacon. Since sendBeacon doesn't report success/failure,
@@ -708,32 +707,6 @@ MixpanelLib.prototype._maybe_clear_batch_queues = function(reason) {
             }
         }
     }, this));
-};
-
-// Flush immediately (cancelling any retry backoff) when connectivity returns
-// or the page becomes visible again, instead of waiting up to 10 minutes.
-// Oversize detection is handled at _init time, not here: init runs on every
-// page load and covers the stale-tab case where 'online' never fires.
-MixpanelLib.prototype._add_batch_retry_listeners = function() {
-    if (!window.addEventListener) {
-        return;
-    }
-    var retry_now = _.bind(function() {
-        if (!this._batch_requests) {
-            return;
-        }
-        _.each(this.request_batchers, function(batcher) {
-            batcher.retryNow();
-        });
-    }, this);
-    window.addEventListener('online', retry_now);
-    if (document && document.addEventListener) {
-        document.addEventListener('visibilitychange', function() {
-            if (document['visibilityState'] === 'visible') {
-                retry_now();
-            }
-        });
-    }
 };
 
 MixpanelLib.prototype.start_batch_senders = function() {

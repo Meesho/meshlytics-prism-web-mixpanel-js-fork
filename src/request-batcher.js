@@ -40,9 +40,7 @@ var RequestBatcher = function(storageKey, options) {
  * Add one item to queue.
  */
 RequestBatcher.prototype.enqueue = function(item, cb) {
-    // Use the configured interval, not the (possibly backed-off) current one, so
-    // items queued during a retry backoff stay pickable by other tabs/page loads.
-    this.queue.enqueue(item, this.libConfig['batch_flush_interval_ms'], cb);
+    this.queue.enqueue(item, this.flushInterval, cb);
 };
 
 /**

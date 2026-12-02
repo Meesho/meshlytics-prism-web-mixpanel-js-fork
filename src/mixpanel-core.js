@@ -711,28 +711,27 @@ MixpanelLib.prototype._maybe_clear_batch_queues = function(reason) {
     }, this));
 };
 
-// On connectivity return / page visibility, (a) run a conditional clear sweep
-// in case the offline period inflated a queue past threshold, and (b) force an
-// immediate flush so queues drain in seconds instead of waiting out the retry
-// backoff (max 10 min).
+// Flush immediately (cancelling any retry backoff) when connectivity returns
+// or the page becomes visible again, instead of waiting up to 10 minutes.
+// Oversize detection is handled at _init time, not here: init runs on every
+// page load and covers the stale-tab case where 'online' never fires.
 MixpanelLib.prototype._add_batch_retry_listeners = function() {
     if (!window.addEventListener) {
         return;
     }
-    var on_recover = _.bind(function(reason) {
+    var retry_now = _.bind(function() {
         if (!this._batch_requests) {
             return;
         }
-        this._maybe_clear_batch_queues(reason);
         _.each(this.request_batchers, function(batcher) {
             batcher.retryNow();
         });
     }, this);
-    window.addEventListener('online', function() { on_recover('ONLINE'); });
+    window.addEventListener('online', retry_now);
     if (document && document.addEventListener) {
         document.addEventListener('visibilitychange', function() {
             if (document['visibilityState'] === 'visible') {
-                on_recover('VISIBLE');
+                retry_now();
             }
         });
     }

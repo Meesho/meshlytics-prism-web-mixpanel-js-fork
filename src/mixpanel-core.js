@@ -124,6 +124,7 @@ var DEFAULT_CONFIG = {
     'batch_flush_interval_ms':           5000,
     'batch_request_timeout_ms':          90000,
     'batch_autostart':                   true,
+    'batch_queue_clear_threshold':       1000,
     'hooks':                             {}
 };
 
@@ -259,6 +260,12 @@ MixpanelLib.prototype._init = function(token, config, name) {
     this.request_batchers = {};
     this._batch_requests = this.get_config('batch_requests');
     if (this._batch_requests) {
+        if (USE_XHR) {
+            // Proactively free the SDK-owned __mpq_ keys if localStorage is
+            // unwritable (likely full) or if one of our own queues has grown
+            // oversized from a prior outage. Re-check support after.
+            this._maybe_clear_batch_queues('INIT');
+        }
         if (!_.localStorage.is_supported(true) || !USE_XHR) {
             this._batch_requests = false;
             console.log('Turning off Mixpanel request-queueing; needs XHR and localStorage support');
@@ -647,6 +654,59 @@ MixpanelLib.prototype.init_batchers = function() {
     if (this.get_config('batch_autostart')) {
         this.start_batch_senders();
     }
+};
+
+// Clear SDK-owned __mpq_ batch queues from localStorage under two conditions,
+// evaluated per queue:
+//   1. localStorage is unwritable (likely full) - wipe all three queue keys to
+//      free space for both our own batching and the host page.
+//   2. A specific queue has accumulated more than batch_queue_clear_threshold
+//      items (default 1000) - wipe only that one. Acts as a safety valve
+//      against unbounded growth during long outages or stuck retry backoff.
+// Only this instance's keys (__mpq_<token>_(ev|pp|gr) plus SharedLock
+// siblings :X/:Y/:Z) are touched. Reports per-queue drops via
+// delivery_metrics_reporter if configured.
+MixpanelLib.prototype._maybe_clear_batch_queues = function(reason) {
+    var threshold = this.get_config('batch_queue_clear_threshold');
+    var storage_unwritable = !_.localStorage.is_supported(true);
+    var prefix = '__mpq_' + this.get_config('token');
+    var delivery_metrics_reporter = this.get_config('delivery_metrics_reporter');
+
+    _.each(['_ev', '_pp', '_gr'], _.bind(function(suffix) {
+        var key = prefix + suffix;
+        var size = 0;
+        try {
+            var entry = _.JSONDecode(window.localStorage.getItem(key));
+            if (_.isArray(entry)) {
+                size = entry.length;
+            }
+        } catch (err) {
+            // unparseable entry; treated as size 0, still cleared if storage is unwritable
+        }
+
+        var oversize = threshold > 0 && size >= threshold;
+        if (!storage_unwritable && !oversize) {
+            return;
+        }
+
+        _.each(['', ':X', ':Y', ':Z'], function(lock_suffix) {
+            try {
+                window.localStorage.removeItem(key + lock_suffix);
+            } catch (err) {
+                // nothing else we can do
+            }
+        });
+
+        var trigger = storage_unwritable ? 'STORAGE_UNWRITABLE' : 'QUEUE_OVERSIZE';
+        var clear_reason = reason + ':' + trigger;
+        if (delivery_metrics_reporter) {
+            try {
+                delivery_metrics_reporter({'type': 'drop', 'count': size, 'reason': clear_reason, 'queue': suffix.slice(1)});
+            } catch (err) {
+                console.error(err);
+            }
+        }
+    }, this));
 };
 
 MixpanelLib.prototype.start_batch_senders = function() {

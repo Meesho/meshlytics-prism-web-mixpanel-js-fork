@@ -290,12 +290,14 @@ RequestBatcher.prototype.reportDeliveryMetric = function(type, count, reason, st
         return;
     }
     try {
+        // quoted keys: this object crosses the public API, so the Closure
+        // Compiler (ADVANCED_OPTIMIZATIONS) must not rename them in mixpanel.min.js
         this.deliveryMetricsReporter({
-            type: type,
-            count: count,
-            reason: reason,
-            status: status,
-            queue: this.queueType
+            'type': type,
+            'count': count,
+            'reason': reason,
+            'status': status,
+            'queue': this.queueType
         });
     } catch(err) {
         logger.error('deliveryMetricsReporter error', err);

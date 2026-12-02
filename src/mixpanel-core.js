@@ -124,8 +124,7 @@ var DEFAULT_CONFIG = {
     'batch_flush_interval_ms':           5000,
     'batch_request_timeout_ms':          90000,
     'batch_autostart':                   true,
-    'batch_queue_max_items':             1000,
-    'batch_queue_max_age_ms':            24 * 60 * 60 * 1000, // 24 hours
+    'batch_queue_clear_threshold':       1000,
     'hooks':                             {}
 };
 
@@ -261,10 +260,11 @@ MixpanelLib.prototype._init = function(token, config, name) {
     this.request_batchers = {};
     this._batch_requests = this.get_config('batch_requests');
     if (this._batch_requests) {
-        if (USE_XHR && !_.localStorage.is_supported(true)) {
-            // localStorage is unwritable, most likely full. Free our own queues
-            // (the usual cause) and re-check before giving up on batching.
-            this._clear_batch_queues('STORAGE_UNWRITABLE_ON_INIT');
+        if (USE_XHR) {
+            // Proactively free the SDK-owned __mpq_ keys if localStorage is
+            // unwritable (likely full) or if one of our own queues has grown
+            // oversized from a prior outage. Re-check support after.
+            this._maybe_clear_batch_queues('INIT');
         }
         if (!_.localStorage.is_supported(true) || !USE_XHR) {
             this._batch_requests = false;
@@ -657,21 +657,39 @@ MixpanelLib.prototype.init_batchers = function() {
     }
 };
 
-// Remove this instance's persisted batch queues and their lock keys directly
-// from localStorage. Only SDK-owned keys are touched.
-MixpanelLib.prototype._clear_batch_queues = function(reason) {
+// Clear SDK-owned __mpq_ batch queues from localStorage under two conditions,
+// evaluated per queue:
+//   1. localStorage is unwritable (likely full) - wipe all three queue keys to
+//      free space for both our own batching and the host page.
+//   2. A specific queue has accumulated more than batch_queue_clear_threshold
+//      items (default 1000) - wipe only that one. Acts as a safety valve
+//      against unbounded growth during long outages or stuck retry backoff.
+// Only this instance's keys (__mpq_<token>_(ev|pp|gr) plus SharedLock
+// siblings :X/:Y/:Z) are touched. Reports per-queue drops via
+// delivery_metrics_reporter if configured.
+MixpanelLib.prototype._maybe_clear_batch_queues = function(reason) {
+    var threshold = this.get_config('batch_queue_clear_threshold');
+    var storage_unwritable = !_.localStorage.is_supported(true);
     var prefix = '__mpq_' + this.get_config('token');
-    var dropped_count = 0;
-    _.each(['_ev', '_pp', '_gr'], function(suffix) {
+    var delivery_metrics_reporter = this.get_config('delivery_metrics_reporter');
+
+    _.each(['_ev', '_pp', '_gr'], _.bind(function(suffix) {
         var key = prefix + suffix;
+        var size = 0;
         try {
             var entry = _.JSONDecode(window.localStorage.getItem(key));
             if (_.isArray(entry)) {
-                dropped_count += entry.length;
+                size = entry.length;
             }
         } catch (err) {
-            // unparseable entry; it gets removed below regardless
+            // unparseable entry; treated as size 0, still cleared if storage is unwritable
         }
+
+        var oversize = threshold > 0 && size >= threshold;
+        if (!storage_unwritable && !oversize) {
+            return;
+        }
+
         _.each(['', ':X', ':Y', ':Z'], function(lock_suffix) {
             try {
                 window.localStorage.removeItem(key + lock_suffix);
@@ -679,37 +697,42 @@ MixpanelLib.prototype._clear_batch_queues = function(reason) {
                 // nothing else we can do
             }
         });
-    });
-    console.error('Cleared Mixpanel batch queues (' + dropped_count + ' items): ' + reason);
-    var delivery_metrics_reporter = this.get_config('delivery_metrics_reporter');
-    if (delivery_metrics_reporter) {
-        try {
-            delivery_metrics_reporter({'type': 'drop', 'count': dropped_count, 'reason': reason, 'queue': 'all'});
-        } catch (err) {
-            console.error(err);
+
+        var trigger = storage_unwritable ? 'STORAGE_UNWRITABLE' : 'QUEUE_OVERSIZE';
+        var clear_reason = reason + ':' + trigger;
+        console.error('Cleared Mixpanel batch queue ' + key + ' (' + size + ' items): ' + clear_reason);
+        if (delivery_metrics_reporter) {
+            try {
+                delivery_metrics_reporter({'type': 'drop', 'count': size, 'reason': clear_reason, 'queue': suffix.slice(1)});
+            } catch (err) {
+                console.error(err);
+            }
         }
-    }
+    }, this));
 };
 
-// Flush immediately (cancelling any retry backoff) when connectivity returns
-// or the page becomes visible again, instead of waiting up to 10 minutes.
+// On connectivity return / page visibility, (a) run a conditional clear sweep
+// in case the offline period inflated a queue past threshold, and (b) force an
+// immediate flush so queues drain in seconds instead of waiting out the retry
+// backoff (max 10 min).
 MixpanelLib.prototype._add_batch_retry_listeners = function() {
     if (!window.addEventListener) {
         return;
     }
-    var retry_now = _.bind(function() {
+    var on_recover = _.bind(function(reason) {
         if (!this._batch_requests) {
             return;
         }
+        this._maybe_clear_batch_queues(reason);
         _.each(this.request_batchers, function(batcher) {
             batcher.retryNow();
         });
     }, this);
-    window.addEventListener('online', retry_now);
+    window.addEventListener('online', function() { on_recover('ONLINE'); });
     if (document && document.addEventListener) {
         document.addEventListener('visibilitychange', function() {
             if (document['visibilityState'] === 'visible') {
-                retry_now();
+                on_recover('VISIBLE');
             }
         });
     }

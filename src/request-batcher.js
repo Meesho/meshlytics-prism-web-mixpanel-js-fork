@@ -14,6 +14,11 @@ var logger = console_with_prefix('batch');
  */
 var RequestBatcher = function(storageKey, options) {
     this.errorReporter = options.errorReporter;
+    this.queue = new RequestQueue(storageKey, {
+        errorReporter: _.bind(this.reportError, this),
+        storage: options.storage
+    });
+
     this.libConfig = options.libConfig;
     this.sendRequest = options.sendRequestFunc;
     this.beforeSendHook = options.beforeSendHook;
@@ -22,17 +27,6 @@ var RequestBatcher = function(storageKey, options) {
     // the consumer (the fork never imports it). Invoked via reportDeliveryMetric().
     this.deliveryMetricsReporter = options.deliveryMetricsReporter;
     this.queueType = options.queueType;
-
-    this.queue = new RequestQueue(storageKey, {
-        errorReporter: _.bind(this.reportError, this),
-        storage: options.storage,
-        // bound the persisted queue so a long outage can't fill localStorage
-        maxItems: this.libConfig['batch_queue_max_items'],
-        maxAgeMS: this.libConfig['batch_queue_max_age_ms'],
-        onItemsDropped: _.bind(function(count, reason) {
-            this.reportDeliveryMetric('drop', count, reason);
-        }, this)
-    });
 
     // seed variable batch size + flush interval with configured values
     this.batchSize = this.libConfig['batch_size'];

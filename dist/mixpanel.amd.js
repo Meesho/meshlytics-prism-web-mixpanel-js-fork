@@ -2014,6 +2014,12 @@ define(function () { 'use strict';
 
         this.pid = options.pid || null; // pass pid to test out storage lock contention scenarios
 
+        // Bounds on the persisted queue so a long outage can't fill localStorage.
+        // 0 / unset disables the respective limit.
+        this.maxItems = options.maxItems || 0;
+        this.maxAgeMS = options.maxAgeMS || 0;
+        this.onItemsDropped = options.onItemsDropped || null;
+
         this.memQueue = [];
     };
 
@@ -2030,16 +2036,18 @@ define(function () { 'use strict';
      * lock is asynchronous.
      */
     RequestQueue.prototype.enqueue = function(item, flushInterval, cb) {
+        var now = new Date().getTime();
         var queueEntry = {
             'id': cheap_guid(),
-            'flushAfter': new Date().getTime() + flushInterval * 2,
+            'flushAfter': now + flushInterval * 2,
+            'enqueuedAt': now,
             'payload': item
         };
 
         this.lock.withLock(_.bind(function lockAcquired() {
             var succeeded;
             try {
-                var storedQueue = this.readFromStorage();
+                var storedQueue = this.trimQueue(this.readFromStorage(), 1);
                 storedQueue.push(queueEntry);
                 succeeded = this.saveToStorage(storedQueue);
                 if (succeeded) {
@@ -2222,6 +2230,74 @@ define(function () { 'use strict';
     };
 
     /**
+     * Enforce the queue bounds on a persisted items array (oldest items first):
+     * drops items older than maxAgeMS, then the oldest items beyond maxItems,
+     * leaving `room` free slots for items about to be added. Dropped items are
+     * also removed from the in-memory queue. Returns the trimmed array.
+     */
+    RequestQueue.prototype.trimQueue = function(items, room) {
+        var now = new Date().getTime();
+        var droppedIDs = {};
+        var expiredCount = 0;
+        var overflowCount = 0;
+
+        if (this.maxAgeMS > 0) {
+            var freshItems = [];
+            for (var i = 0; i < items.length; i++) {
+                var item = items[i];
+                // entries queued by older lib versions have no enqueuedAt; flushAfter is a close proxy
+                var queuedAt = item['enqueuedAt'] || item['flushAfter'] || now;
+                if (now - queuedAt > this.maxAgeMS) {
+                    droppedIDs[item['id']] = true;
+                    expiredCount++;
+                } else {
+                    freshItems.push(item);
+                }
+            }
+            items = freshItems;
+        }
+
+        if (this.maxItems > 0) {
+            var excess = items.length - Math.max(0, this.maxItems - (room || 0));
+            if (excess > 0) {
+                _.each(items.slice(0, excess), function(item) {
+                    droppedIDs[item['id']] = true;
+                });
+                overflowCount = excess;
+                items = items.slice(excess);
+            }
+        }
+
+        if (expiredCount || overflowCount) {
+            var keptMemItems = [];
+            _.each(this.memQueue, function(memItem) {
+                if (!droppedIDs[memItem['id']]) {
+                    keptMemItems.push(memItem);
+                }
+            });
+            this.memQueue = keptMemItems;
+            if (expiredCount) {
+                this.reportDropped(expiredCount, 'QUEUE_EXPIRED');
+            }
+            if (overflowCount) {
+                this.reportDropped(overflowCount, 'QUEUE_OVERFLOW');
+            }
+        }
+        return items;
+    };
+
+    RequestQueue.prototype.reportDropped = function(count, reason) {
+        logger$1.error('Dropped ' + count + ' queued item(s): ' + reason);
+        if (this.onItemsDropped) {
+            try {
+                this.onItemsDropped(count, reason);
+            } catch (err) {
+                logger$1.error(err);
+            }
+        }
+    };
+
+    /**
      * Read and parse items array from localStorage entry, handling
      * malformed/missing data if necessary.
      */
@@ -2279,11 +2355,6 @@ define(function () { 'use strict';
      */
     var RequestBatcher = function(storageKey, options) {
         this.errorReporter = options.errorReporter;
-        this.queue = new RequestQueue(storageKey, {
-            errorReporter: _.bind(this.reportError, this),
-            storage: options.storage
-        });
-
         this.libConfig = options.libConfig;
         this.sendRequest = options.sendRequestFunc;
         this.beforeSendHook = options.beforeSendHook;
@@ -2292,6 +2363,17 @@ define(function () { 'use strict';
         // the consumer (the fork never imports it). Invoked via reportDeliveryMetric().
         this.deliveryMetricsReporter = options.deliveryMetricsReporter;
         this.queueType = options.queueType;
+
+        this.queue = new RequestQueue(storageKey, {
+            errorReporter: _.bind(this.reportError, this),
+            storage: options.storage,
+            // bound the persisted queue so a long outage can't fill localStorage
+            maxItems: this.libConfig['batch_queue_max_items'],
+            maxAgeMS: this.libConfig['batch_queue_max_age_ms'],
+            onItemsDropped: _.bind(function(count, reason) {
+                this.reportDeliveryMetric('drop', count, reason);
+            }, this)
+        });
 
         // seed variable batch size + flush interval with configured values
         this.batchSize = this.libConfig['batch_size'];
@@ -2305,7 +2387,9 @@ define(function () { 'use strict';
      * Add one item to queue.
      */
     RequestBatcher.prototype.enqueue = function(item, cb) {
-        this.queue.enqueue(item, this.flushInterval, cb);
+        // Use the configured interval, not the (possibly backed-off) current one, so
+        // items queued during a retry backoff stay pickable by other tabs/page loads.
+        this.queue.enqueue(item, this.libConfig['batch_flush_interval_ms'], cb);
     };
 
     /**
@@ -2315,6 +2399,23 @@ define(function () { 'use strict';
     RequestBatcher.prototype.start = function() {
         this.stopped = false;
         this.consecutiveRemovalFailures = 0;
+        this.flush();
+    };
+
+    /**
+     * Cancel any pending (backed-off) retry and flush now with the default
+     * interval restored. Used when the network comes back or the page becomes
+     * visible again. No-op if stopped or a request is already in flight.
+     */
+    RequestBatcher.prototype.retryNow = function() {
+        if (this.stopped || this.requestInProgress) {
+            return;
+        }
+        if (this.timeoutID) {
+            clearTimeout(this.timeoutID);
+            this.timeoutID = null;
+        }
+        this.flushInterval = this.libConfig['batch_flush_interval_ms'];
         this.flush();
     };
 
@@ -2555,12 +2656,14 @@ define(function () { 'use strict';
             return;
         }
         try {
+            // quoted keys: this object crosses the public API, so the Closure
+            // Compiler (ADVANCED_OPTIMIZATIONS) must not rename them in mixpanel.min.js
             this.deliveryMetricsReporter({
-                type: type,
-                count: count,
-                reason: reason,
-                status: status,
-                queue: this.queueType
+                'type': type,
+                'count': count,
+                'reason': reason,
+                'status': status,
+                'queue': this.queueType
             });
         } catch(err) {
             logger.error('deliveryMetricsReporter error', err);
@@ -4167,6 +4270,8 @@ define(function () { 'use strict';
         'batch_flush_interval_ms':           5000,
         'batch_request_timeout_ms':          90000,
         'batch_autostart':                   true,
+        'batch_queue_max_items':             1000,
+        'batch_queue_max_age_ms':            24 * 60 * 60 * 1000, // 24 hours
         'hooks':                             {}
     };
 
@@ -4302,11 +4407,17 @@ define(function () { 'use strict';
         this.request_batchers = {};
         this._batch_requests = this.get_config('batch_requests');
         if (this._batch_requests) {
+            if (USE_XHR && !_.localStorage.is_supported(true)) {
+                // localStorage is unwritable, most likely full. Free our own queues
+                // (the usual cause) and re-check before giving up on batching.
+                this._clear_batch_queues('STORAGE_UNWRITABLE_ON_INIT');
+            }
             if (!_.localStorage.is_supported(true) || !USE_XHR) {
                 this._batch_requests = false;
                 console.log('Turning off Mixpanel request-queueing; needs XHR and localStorage support');
             } else {
                 this.init_batchers();
+                this._add_batch_retry_listeners();
                 if (sendBeacon && window$1.addEventListener) {
                     // Before page closes or hides (user tabs away etc), attempt to flush any events
                     // queued up via navigator.sendBeacon. Since sendBeacon doesn't report success/failure,
@@ -4689,6 +4800,64 @@ define(function () { 'use strict';
         }
         if (this.get_config('batch_autostart')) {
             this.start_batch_senders();
+        }
+    };
+
+    // Remove this instance's persisted batch queues and their lock keys directly
+    // from localStorage. Only SDK-owned keys are touched.
+    MixpanelLib.prototype._clear_batch_queues = function(reason) {
+        var prefix = '__mpq_' + this.get_config('token');
+        var dropped_count = 0;
+        _.each(['_ev', '_pp', '_gr'], function(suffix) {
+            var key = prefix + suffix;
+            try {
+                var entry = _.JSONDecode(window$1.localStorage.getItem(key));
+                if (_.isArray(entry)) {
+                    dropped_count += entry.length;
+                }
+            } catch (err) {
+                // unparseable entry; it gets removed below regardless
+            }
+            _.each(['', ':X', ':Y', ':Z'], function(lock_suffix) {
+                try {
+                    window$1.localStorage.removeItem(key + lock_suffix);
+                } catch (err) {
+                    // nothing else we can do
+                }
+            });
+        });
+        console.error('Cleared Mixpanel batch queues (' + dropped_count + ' items): ' + reason);
+        var delivery_metrics_reporter = this.get_config('delivery_metrics_reporter');
+        if (delivery_metrics_reporter) {
+            try {
+                delivery_metrics_reporter({'type': 'drop', 'count': dropped_count, 'reason': reason, 'queue': 'all'});
+            } catch (err) {
+                console.error(err);
+            }
+        }
+    };
+
+    // Flush immediately (cancelling any retry backoff) when connectivity returns
+    // or the page becomes visible again, instead of waiting up to 10 minutes.
+    MixpanelLib.prototype._add_batch_retry_listeners = function() {
+        if (!window$1.addEventListener) {
+            return;
+        }
+        var retry_now = _.bind(function() {
+            if (!this._batch_requests) {
+                return;
+            }
+            _.each(this.request_batchers, function(batcher) {
+                batcher.retryNow();
+            });
+        }, this);
+        window$1.addEventListener('online', retry_now);
+        if (document$1 && document$1.addEventListener) {
+            document$1.addEventListener('visibilitychange', function() {
+                if (document$1['visibilityState'] === 'visible') {
+                    retry_now();
+                }
+            });
         }
     };
 

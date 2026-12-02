@@ -14,11 +14,6 @@ var logger = console_with_prefix('batch');
  */
 var RequestBatcher = function(storageKey, options) {
     this.errorReporter = options.errorReporter;
-    this.queue = new RequestQueue(storageKey, {
-        errorReporter: _.bind(this.reportError, this),
-        storage: options.storage
-    });
-
     this.libConfig = options.libConfig;
     this.sendRequest = options.sendRequestFunc;
     this.beforeSendHook = options.beforeSendHook;
@@ -27,6 +22,17 @@ var RequestBatcher = function(storageKey, options) {
     // the consumer (the fork never imports it). Invoked via reportDeliveryMetric().
     this.deliveryMetricsReporter = options.deliveryMetricsReporter;
     this.queueType = options.queueType;
+
+    this.queue = new RequestQueue(storageKey, {
+        errorReporter: _.bind(this.reportError, this),
+        storage: options.storage,
+        // bound the persisted queue so a long outage can't fill localStorage
+        maxItems: this.libConfig['batch_queue_max_items'],
+        maxAgeMS: this.libConfig['batch_queue_max_age_ms'],
+        onItemsDropped: _.bind(function(count, reason) {
+            this.reportDeliveryMetric('drop', count, reason);
+        }, this)
+    });
 
     // seed variable batch size + flush interval with configured values
     this.batchSize = this.libConfig['batch_size'];
@@ -40,7 +46,9 @@ var RequestBatcher = function(storageKey, options) {
  * Add one item to queue.
  */
 RequestBatcher.prototype.enqueue = function(item, cb) {
-    this.queue.enqueue(item, this.flushInterval, cb);
+    // Use the configured interval, not the (possibly backed-off) current one, so
+    // items queued during a retry backoff stay pickable by other tabs/page loads.
+    this.queue.enqueue(item, this.libConfig['batch_flush_interval_ms'], cb);
 };
 
 /**
@@ -50,6 +58,23 @@ RequestBatcher.prototype.enqueue = function(item, cb) {
 RequestBatcher.prototype.start = function() {
     this.stopped = false;
     this.consecutiveRemovalFailures = 0;
+    this.flush();
+};
+
+/**
+ * Cancel any pending (backed-off) retry and flush now with the default
+ * interval restored. Used when the network comes back or the page becomes
+ * visible again. No-op if stopped or a request is already in flight.
+ */
+RequestBatcher.prototype.retryNow = function() {
+    if (this.stopped || this.requestInProgress) {
+        return;
+    }
+    if (this.timeoutID) {
+        clearTimeout(this.timeoutID);
+        this.timeoutID = null;
+    }
+    this.flushInterval = this.libConfig['batch_flush_interval_ms'];
     this.flush();
 };
 
@@ -290,12 +315,14 @@ RequestBatcher.prototype.reportDeliveryMetric = function(type, count, reason, st
         return;
     }
     try {
+        // quoted keys: this object crosses the public API, so the Closure
+        // Compiler (ADVANCED_OPTIMIZATIONS) must not rename them in mixpanel.min.js
         this.deliveryMetricsReporter({
-            type: type,
-            count: count,
-            reason: reason,
-            status: status,
-            queue: this.queueType
+            'type': type,
+            'count': count,
+            'reason': reason,
+            'status': status,
+            'queue': this.queueType
         });
     } catch(err) {
         logger.error('deliveryMetricsReporter error', err);

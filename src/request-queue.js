@@ -28,6 +28,12 @@ var RequestQueue = function(storageKey, options) {
 
     this.pid = options.pid || null; // pass pid to test out storage lock contention scenarios
 
+    // Bounds on the persisted queue so a long outage can't fill localStorage.
+    // 0 / unset disables the respective limit.
+    this.maxItems = options.maxItems || 0;
+    this.maxAgeMS = options.maxAgeMS || 0;
+    this.onItemsDropped = options.onItemsDropped || null;
+
     this.memQueue = [];
 };
 
@@ -44,16 +50,18 @@ var RequestQueue = function(storageKey, options) {
  * lock is asynchronous.
  */
 RequestQueue.prototype.enqueue = function(item, flushInterval, cb) {
+    var now = new Date().getTime();
     var queueEntry = {
         'id': cheap_guid(),
-        'flushAfter': new Date().getTime() + flushInterval * 2,
+        'flushAfter': now + flushInterval * 2,
+        'enqueuedAt': now,
         'payload': item
     };
 
     this.lock.withLock(_.bind(function lockAcquired() {
         var succeeded;
         try {
-            var storedQueue = this.readFromStorage();
+            var storedQueue = this.trimQueue(this.readFromStorage(), 1);
             storedQueue.push(queueEntry);
             succeeded = this.saveToStorage(storedQueue);
             if (succeeded) {
@@ -233,6 +241,74 @@ RequestQueue.prototype.updatePayloads = function(itemsToUpdate, cb) {
             cb(false);
         }
     }, this), this.pid);
+};
+
+/**
+ * Enforce the queue bounds on a persisted items array (oldest items first):
+ * drops items older than maxAgeMS, then the oldest items beyond maxItems,
+ * leaving `room` free slots for items about to be added. Dropped items are
+ * also removed from the in-memory queue. Returns the trimmed array.
+ */
+RequestQueue.prototype.trimQueue = function(items, room) {
+    var now = new Date().getTime();
+    var droppedIDs = {};
+    var expiredCount = 0;
+    var overflowCount = 0;
+
+    if (this.maxAgeMS > 0) {
+        var freshItems = [];
+        for (var i = 0; i < items.length; i++) {
+            var item = items[i];
+            // entries queued by older lib versions have no enqueuedAt; flushAfter is a close proxy
+            var queuedAt = item['enqueuedAt'] || item['flushAfter'] || now;
+            if (now - queuedAt > this.maxAgeMS) {
+                droppedIDs[item['id']] = true;
+                expiredCount++;
+            } else {
+                freshItems.push(item);
+            }
+        }
+        items = freshItems;
+    }
+
+    if (this.maxItems > 0) {
+        var excess = items.length - Math.max(0, this.maxItems - (room || 0));
+        if (excess > 0) {
+            _.each(items.slice(0, excess), function(item) {
+                droppedIDs[item['id']] = true;
+            });
+            overflowCount = excess;
+            items = items.slice(excess);
+        }
+    }
+
+    if (expiredCount || overflowCount) {
+        var keptMemItems = [];
+        _.each(this.memQueue, function(memItem) {
+            if (!droppedIDs[memItem['id']]) {
+                keptMemItems.push(memItem);
+            }
+        });
+        this.memQueue = keptMemItems;
+        if (expiredCount) {
+            this.reportDropped(expiredCount, 'QUEUE_EXPIRED');
+        }
+        if (overflowCount) {
+            this.reportDropped(overflowCount, 'QUEUE_OVERFLOW');
+        }
+    }
+    return items;
+};
+
+RequestQueue.prototype.reportDropped = function(count, reason) {
+    logger.error('Dropped ' + count + ' queued item(s): ' + reason);
+    if (this.onItemsDropped) {
+        try {
+            this.onItemsDropped(count, reason);
+        } catch (err) {
+            logger.error(err);
+        }
+    }
 };
 
 /**

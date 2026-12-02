@@ -124,6 +124,8 @@ var DEFAULT_CONFIG = {
     'batch_flush_interval_ms':           5000,
     'batch_request_timeout_ms':          90000,
     'batch_autostart':                   true,
+    'batch_queue_max_items':             1000,
+    'batch_queue_max_age_ms':            24 * 60 * 60 * 1000, // 24 hours
     'hooks':                             {}
 };
 
@@ -259,11 +261,17 @@ MixpanelLib.prototype._init = function(token, config, name) {
     this.request_batchers = {};
     this._batch_requests = this.get_config('batch_requests');
     if (this._batch_requests) {
+        if (USE_XHR && !_.localStorage.is_supported(true)) {
+            // localStorage is unwritable, most likely full. Free our own queues
+            // (the usual cause) and re-check before giving up on batching.
+            this._clear_batch_queues('STORAGE_UNWRITABLE_ON_INIT');
+        }
         if (!_.localStorage.is_supported(true) || !USE_XHR) {
             this._batch_requests = false;
             console.log('Turning off Mixpanel request-queueing; needs XHR and localStorage support');
         } else {
             this.init_batchers();
+            this._add_batch_retry_listeners();
             if (sendBeacon && window.addEventListener) {
                 // Before page closes or hides (user tabs away etc), attempt to flush any events
                 // queued up via navigator.sendBeacon. Since sendBeacon doesn't report success/failure,
@@ -646,6 +654,64 @@ MixpanelLib.prototype.init_batchers = function() {
     }
     if (this.get_config('batch_autostart')) {
         this.start_batch_senders();
+    }
+};
+
+// Remove this instance's persisted batch queues and their lock keys directly
+// from localStorage. Only SDK-owned keys are touched.
+MixpanelLib.prototype._clear_batch_queues = function(reason) {
+    var prefix = '__mpq_' + this.get_config('token');
+    var dropped_count = 0;
+    _.each(['_ev', '_pp', '_gr'], function(suffix) {
+        var key = prefix + suffix;
+        try {
+            var entry = _.JSONDecode(window.localStorage.getItem(key));
+            if (_.isArray(entry)) {
+                dropped_count += entry.length;
+            }
+        } catch (err) {
+            // unparseable entry; it gets removed below regardless
+        }
+        _.each(['', ':X', ':Y', ':Z'], function(lock_suffix) {
+            try {
+                window.localStorage.removeItem(key + lock_suffix);
+            } catch (err) {
+                // nothing else we can do
+            }
+        });
+    });
+    console.error('Cleared Mixpanel batch queues (' + dropped_count + ' items): ' + reason);
+    var delivery_metrics_reporter = this.get_config('delivery_metrics_reporter');
+    if (delivery_metrics_reporter) {
+        try {
+            delivery_metrics_reporter({'type': 'drop', 'count': dropped_count, 'reason': reason, 'queue': 'all'});
+        } catch (err) {
+            console.error(err);
+        }
+    }
+};
+
+// Flush immediately (cancelling any retry backoff) when connectivity returns
+// or the page becomes visible again, instead of waiting up to 10 minutes.
+MixpanelLib.prototype._add_batch_retry_listeners = function() {
+    if (!window.addEventListener) {
+        return;
+    }
+    var retry_now = _.bind(function() {
+        if (!this._batch_requests) {
+            return;
+        }
+        _.each(this.request_batchers, function(batcher) {
+            batcher.retryNow();
+        });
+    }, this);
+    window.addEventListener('online', retry_now);
+    if (document && document.addEventListener) {
+        document.addEventListener('visibilitychange', function() {
+            if (document['visibilityState'] === 'visible') {
+                retry_now();
+            }
+        });
     }
 };
 
